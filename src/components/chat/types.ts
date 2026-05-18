@@ -18,9 +18,18 @@ export type Conversation = {
   updated_at: string;
 };
 
+export type Attachment = {
+  url: string;
+  type: "image";
+  name?: string;
+  mime?: string;
+  size?: number;
+};
+
 export type Message = {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
+  attachments?: Attachment[];
   pending?: boolean;
 };

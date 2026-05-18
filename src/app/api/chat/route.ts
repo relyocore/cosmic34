@@ -1,15 +1,70 @@
 import { type NextRequest } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { createOpenRouterClient, DEFAULT_MODEL } from "@/lib/ai/openrouter";
+import {
+  createOpenRouterClient,
+  DEFAULT_MODEL,
+  VISION_MODEL,
+} from "@/lib/ai/openrouter";
 import { buildSystemPrompt } from "@/lib/ai/system-prompt";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+type Attachment = {
+  url: string;
+  type: "image";
+  name?: string;
+  mime?: string;
+  size?: number;
+};
+
 type ChatBody = {
   conversation_id?: string | null;
   message: string;
+  attachments?: Attachment[];
 };
+
+type ChatTurn = {
+  role: "user" | "assistant";
+  content: string;
+  attachments: Attachment[];
+};
+
+/**
+ * Build an OpenAI-style "messages" array. When a turn has image attachments,
+ * we use the multipart content shape that vision models expect:
+ *   [{ type: "text", text }, { type: "image_url", image_url: { url } }]
+ */
+function buildMultimodalMessages(
+  systemPrompt: string,
+  turns: ChatTurn[],
+) {
+  type ContentPart =
+    | { type: "text"; text: string }
+    | { type: "image_url"; image_url: { url: string } };
+
+  const out: Array<{
+    role: "system" | "user" | "assistant";
+    content: string | ContentPart[];
+  }> = [{ role: "system", content: systemPrompt }];
+
+  for (const t of turns) {
+    if (t.role === "assistant" || t.attachments.length === 0) {
+      out.push({ role: t.role, content: t.content });
+      continue;
+    }
+    const parts: ContentPart[] = [];
+    if (t.content.trim()) parts.push({ type: "text", text: t.content });
+    for (const a of t.attachments) {
+      if (a.type === "image" && a.url) {
+        parts.push({ type: "image_url", image_url: { url: a.url } });
+      }
+    }
+    out.push({ role: "user", content: parts });
+  }
+
+  return out;
+}
 
 export async function POST(request: NextRequest) {
   const supabase = await createClient();
@@ -24,11 +79,21 @@ export async function POST(request: NextRequest) {
   }
 
   const body = (await request.json().catch(() => null)) as ChatBody | null;
-  if (!body || typeof body.message !== "string" || !body.message.trim()) {
-    return new Response(JSON.stringify({ error: "Message required" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" },
-    });
+  const text = body?.message?.trim() ?? "";
+  const attachments: Attachment[] = Array.isArray(body?.attachments)
+    ? body!.attachments!.filter(
+        (a) => a && a.type === "image" && typeof a.url === "string",
+      )
+    : [];
+
+  if (!text && attachments.length === 0) {
+    return new Response(
+      JSON.stringify({ error: "Message or image required" }),
+      {
+        status: 400,
+        headers: { "Content-Type": "application/json" },
+      },
+    );
   }
 
   // 1. Profile (must be onboarded)
@@ -48,7 +113,7 @@ export async function POST(request: NextRequest) {
   }
 
   // 2. Resolve / create conversation
-  let conversationId = body.conversation_id ?? null;
+  let conversationId = body?.conversation_id ?? null;
   if (conversationId) {
     const { data: existing } = await supabase
       .from("conversations")
@@ -62,27 +127,33 @@ export async function POST(request: NextRequest) {
   }
 
   if (!conversationId) {
-    const initialTitle = body.message.slice(0, 60);
+    const initialTitle =
+      (text || (attachments.length ? "Image consultation" : "")).slice(0, 60) ||
+      "New consultation";
     const { data: created, error } = await supabase
       .from("conversations")
       .insert({ user_id: user.id, title: initialTitle })
       .select("id")
       .single();
     if (error || !created) {
-      return new Response(JSON.stringify({ error: error?.message ?? "DB error" }), {
-        status: 500,
-        headers: { "Content-Type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({ error: error?.message ?? "DB error" }),
+        {
+          status: 500,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
     }
     conversationId = created.id;
   }
 
-  // 3. Save user message
+  // 3. Save user message (with attachments)
   const { error: insertUserErr } = await supabase.from("messages").insert({
     conversation_id: conversationId,
     user_id: user.id,
     role: "user",
-    content: body.message,
+    content: text,
+    attachments,
   });
   if (insertUserErr) {
     return new Response(JSON.stringify({ error: insertUserErr.message }), {
@@ -91,19 +162,29 @@ export async function POST(request: NextRequest) {
     });
   }
 
-  // Touch conversation for ordering
+  // Touch conversation for ordering (also handled by trigger, this is a safety)
   await supabase
     .from("conversations")
     .update({ updated_at: new Date().toISOString() })
     .eq("id", conversationId);
 
-  // 4. Pull recent history (limit to last 30 messages to keep cost sane)
+  // 4. Pull recent history (last 60 turns)
   const { data: history } = await supabase
     .from("messages")
-    .select("role, content")
+    .select("role, content, attachments")
     .eq("conversation_id", conversationId)
     .order("created_at", { ascending: true })
     .limit(60);
+
+  const turns: ChatTurn[] = (history ?? []).map((m) => ({
+    role: m.role as "user" | "assistant",
+    content: m.content ?? "",
+    attachments: Array.isArray(m.attachments)
+      ? (m.attachments as Attachment[]).filter(
+          (a) => a && a.type === "image" && typeof a.url === "string",
+        )
+      : [],
+  }));
 
   const todayIso = new Date().toISOString().slice(0, 10);
   const systemPrompt = buildSystemPrompt(
@@ -117,22 +198,18 @@ export async function POST(request: NextRequest) {
     todayIso,
   );
 
-  const messages = [
-    { role: "system" as const, content: systemPrompt },
-    ...(history ?? []).map((m) => ({
-      role: m.role as "user" | "assistant",
-      content: m.content,
-    })),
-  ];
+  // Anything in history (or this turn) has an image -> use vision model
+  const hasAnyImage = turns.some((t) => t.attachments.length > 0);
+  const model = hasAnyImage ? VISION_MODEL : DEFAULT_MODEL;
+
+  const messages = buildMultimodalMessages(systemPrompt, turns);
 
   // 5. Stream from OpenRouter
   const openai = createOpenRouterClient();
-
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream({
     async start(controller) {
-      // Send conversation id up-front as a JSON line.
       controller.enqueue(
         encoder.encode(
           JSON.stringify({ type: "meta", conversation_id: conversationId }) +
@@ -144,10 +221,14 @@ export async function POST(request: NextRequest) {
 
       try {
         const completion = await openai.chat.completions.create({
-          model: DEFAULT_MODEL,
+          model,
           stream: true,
           temperature: 0.7,
-          messages,
+          // The OpenAI SDK types are stricter than what OpenRouter accepts for
+          // multipart user messages, so we cast here.
+          messages: messages as Parameters<
+            typeof openai.chat.completions.create
+          >[0]["messages"],
         });
 
         for await (const chunk of completion) {
@@ -181,6 +262,7 @@ export async function POST(request: NextRequest) {
           user_id: user.id,
           role: "assistant",
           content: assistantText,
+          model,
         });
         await supabase
           .from("conversations")

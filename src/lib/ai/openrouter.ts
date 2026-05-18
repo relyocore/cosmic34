@@ -20,5 +20,13 @@ export function createOpenRouterClient() {
   });
 }
 
+/** Text-only default. Fast + cheap. */
 export const DEFAULT_MODEL =
   process.env.OPENROUTER_MODEL ?? "meta-llama/llama-3.3-70b-instruct";
+
+/**
+ * Vision-capable model used automatically whenever the conversation includes
+ * any image attachment. Override with OPENROUTER_VISION_MODEL.
+ */
+export const VISION_MODEL =
+  process.env.OPENROUTER_VISION_MODEL ?? "google/gemini-2.0-flash-001";

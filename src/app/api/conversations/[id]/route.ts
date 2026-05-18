@@ -29,7 +29,7 @@ export async function GET(_request: NextRequest, ctx: Ctx) {
 
   const { data: messages, error: msgErr } = await supabase
     .from("messages")
-    .select("id, role, content, created_at")
+    .select("id, role, content, attachments, created_at")
     .eq("conversation_id", id)
     .order("created_at", { ascending: true });
 

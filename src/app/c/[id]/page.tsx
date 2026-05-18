@@ -50,7 +50,7 @@ export default async function ConversationPage({
       .limit(100),
     supabase
       .from("messages")
-      .select("id, role, content, created_at")
+      .select("id, role, content, attachments, created_at")
       .eq("conversation_id", id)
       .order("created_at", { ascending: true }),
   ]);
@@ -75,6 +75,7 @@ export default async function ConversationPage({
         id: m.id,
         role: m.role as "user" | "assistant" | "system",
         content: m.content,
+        attachments: Array.isArray(m.attachments) ? m.attachments : [],
       }))}
     />
   );

@@ -209,15 +209,26 @@ create table if not exists public.messages (
   conversation_id uuid not null references public.conversations(id) on delete cascade,
   user_id         uuid not null references auth.users(id) on delete cascade,
   role            text not null check (role in ('user', 'assistant', 'system')),
-  content         text not null check (length(content) > 0),
+  content         text not null,
+  -- attachments: array of { url, type: 'image', name?, size?, width?, height? }
+  attachments     jsonb not null default '[]'::jsonb,
   -- token accounting / model info, useful for billing & debugging
   model           text,
   prompt_tokens   int,
   completion_tokens int,
   total_tokens    int,
   metadata        jsonb not null default '{}'::jsonb,
-  created_at      timestamptz not null default now()
+  created_at      timestamptz not null default now(),
+  -- a message must have either text content OR at least one attachment
+  constraint messages_has_payload check (
+    length(coalesce(content, '')) > 0
+    or jsonb_array_length(attachments) > 0
+  )
 );
+
+-- For older databases that already had this table, add the new column
+alter table public.messages
+  add column if not exists attachments jsonb not null default '[]'::jsonb;
 
 comment on table public.messages is 'Individual chat turns inside a conversation';
 
@@ -372,6 +383,54 @@ create policy "Users delete their own avatar"
   on storage.objects for delete
   using (
     bucket_id = 'avatars'
+    and (storage.foldername(name))[1] = auth.uid()::text
+  );
+
+
+-- ---------------------------------------------------------------------------
+-- 8b. STORAGE: CHAT-IMAGES BUCKET
+--    Public-read so the model and the UI can both display images via URL.
+--    Owner-only write/update/delete. Path convention: <user_id>/<filename>.
+-- ---------------------------------------------------------------------------
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'chat-images',
+  'chat-images',
+  true,
+  10485760,                       -- 10 MB max per file
+  array['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+)
+on conflict (id) do update
+  set public            = excluded.public,
+      file_size_limit   = excluded.file_size_limit,
+      allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Chat images are publicly readable" on storage.objects;
+create policy "Chat images are publicly readable"
+  on storage.objects for select
+  using (bucket_id = 'chat-images');
+
+drop policy if exists "Users upload their own chat images" on storage.objects;
+create policy "Users upload their own chat images"
+  on storage.objects for insert
+  with check (
+    bucket_id = 'chat-images'
+    and (storage.foldername(name))[1] = auth.uid()::text
+  );
+
+drop policy if exists "Users update their own chat images" on storage.objects;
+create policy "Users update their own chat images"
+  on storage.objects for update
+  using (
+    bucket_id = 'chat-images'
+    and (storage.foldername(name))[1] = auth.uid()::text
+  );
+
+drop policy if exists "Users delete their own chat images" on storage.objects;
+create policy "Users delete their own chat images"
+  on storage.objects for delete
+  using (
+    bucket_id = 'chat-images'
     and (storage.foldername(name))[1] = auth.uid()::text
   );
 

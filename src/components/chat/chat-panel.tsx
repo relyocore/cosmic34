@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ChangeEvent,
   KeyboardEvent,
   useCallback,
   useEffect,
@@ -9,16 +10,24 @@ import {
   useState,
 } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowUp, Loader2, Sparkles } from "lucide-react";
+import {
+  ArrowUp,
+  ImageIcon,
+  Loader2,
+  Paperclip,
+  Sparkles,
+  X,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { cn } from "@/lib/utils";
+import { createClient } from "@/lib/supabase/client";
 import { Markdown } from "./markdown";
 
-import type { ChatProfile, ChatUser, Message } from "./types";
+import type { Attachment, ChatProfile, ChatUser, Message } from "./types";
 
 const SUGGESTIONS = [
   {
@@ -38,6 +47,18 @@ const SUGGESTIONS = [
     body: "Kya mujhe Manglik dosh ya Shani sade-sati ka prabhav hai?",
   },
 ];
+
+const MAX_IMAGES = 4;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB
+
+type LocalAttachment = Attachment & {
+  /** Local-only id for de-duping pending uploads */
+  localId: string;
+  /** Pending while uploading */
+  uploading?: boolean;
+  /** Object URL while uploading; replaced by Supabase public url after */
+  previewUrl?: string;
+};
 
 type Props = {
   user: ChatUser;
@@ -59,6 +80,7 @@ export function ChatPanel({
   const router = useRouter();
   const [messages, setMessages] = useState<Message[]>(initialMessages);
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<LocalAttachment[]>([]);
   const [sending, setSending] = useState(false);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
@@ -86,24 +108,141 @@ export function ChatPanel({
       .toUpperCase();
   }, [profile.full_name, user.email]);
 
+  const supabase = useMemo(() => createClient(), []);
+
+  const uploadImage = useCallback(
+    async (file: File) => {
+      const localId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const previewUrl = URL.createObjectURL(file);
+
+      setAttachments((prev) => [
+        ...prev,
+        {
+          localId,
+          type: "image",
+          url: previewUrl,
+          previewUrl,
+          name: file.name,
+          mime: file.type,
+          size: file.size,
+          uploading: true,
+        },
+      ]);
+
+      try {
+        const ext = file.name.split(".").pop()?.toLowerCase() || "jpg";
+        const path = `${user.id}/${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 8)}.${ext}`;
+
+        const { error: upErr } = await supabase.storage
+          .from("chat-images")
+          .upload(path, file, {
+            cacheControl: "3600",
+            upsert: false,
+            contentType: file.type,
+          });
+        if (upErr) throw upErr;
+
+        const {
+          data: { publicUrl },
+        } = supabase.storage.from("chat-images").getPublicUrl(path);
+
+        setAttachments((prev) =>
+          prev.map((a) =>
+            a.localId === localId
+              ? { ...a, url: publicUrl, uploading: false }
+              : a,
+          ),
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Upload failed";
+        toast.error(msg);
+        setAttachments((prev) => prev.filter((a) => a.localId !== localId));
+        URL.revokeObjectURL(previewUrl);
+      }
+    },
+    [supabase, user.id],
+  );
+
+  const handleFiles = useCallback(
+    (files: FileList | File[]) => {
+      const list = Array.from(files);
+      const slots = MAX_IMAGES - attachments.length;
+      if (slots <= 0) {
+        toast.error(`You can attach up to ${MAX_IMAGES} images per message`);
+        return;
+      }
+
+      for (const f of list.slice(0, slots)) {
+        if (!f.type.startsWith("image/")) {
+          toast.error(`${f.name} is not an image`);
+          continue;
+        }
+        if (f.size > MAX_IMAGE_BYTES) {
+          toast.error(`${f.name} is larger than 8 MB`);
+          continue;
+        }
+        uploadImage(f);
+      }
+    },
+    [attachments.length, uploadImage],
+  );
+
+  const removeAttachment = useCallback((localId: string) => {
+    setAttachments((prev) => {
+      const found = prev.find((a) => a.localId === localId);
+      if (found?.previewUrl) URL.revokeObjectURL(found.previewUrl);
+      return prev.filter((a) => a.localId !== localId);
+    });
+  }, []);
+
   const send = useCallback(
-    async (text: string) => {
-      const trimmed = text.trim();
-      if (!trimmed || sending) return;
+    async (textOverride?: string) => {
+      const text = (textOverride ?? input).trim();
+      const ready = attachments.filter((a) => !a.uploading);
+      const stillUploading = attachments.some((a) => a.uploading);
+
+      if (!text && ready.length === 0) return;
+      if (sending) return;
+      if (stillUploading) {
+        toast.error("Wait for the image to finish uploading");
+        return;
+      }
 
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
+
+      const outboundAttachments: Attachment[] = ready.map((a) => ({
+        type: "image",
+        url: a.url,
+        name: a.name,
+        mime: a.mime,
+        size: a.size,
+      }));
 
       const tempUserId = `local-user-${Date.now()}`;
       const tempAssistantId = `local-assistant-${Date.now()}`;
 
       setMessages((prev) => [
         ...prev,
-        { id: tempUserId, role: "user", content: trimmed },
+        {
+          id: tempUserId,
+          role: "user",
+          content: text,
+          attachments: outboundAttachments,
+        },
         { id: tempAssistantId, role: "assistant", content: "", pending: true },
       ]);
+
+      // Clear composer
       setInput("");
+      // Revoke local previews — public URLs are already stored
+      attachments.forEach((a) => {
+        if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+      });
+      setAttachments([]);
       setSending(true);
 
       try {
@@ -112,7 +251,8 @@ export function ChatPanel({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             conversation_id: conversationId,
-            message: trimmed,
+            message: text,
+            attachments: outboundAttachments,
           }),
           signal: controller.signal,
         });
@@ -172,14 +312,14 @@ export function ChatPanel({
 
         if (resolvedConversationId) {
           onConversationTouched(resolvedConversationId);
-          // Sync route if we created a new conversation
           if (!conversationId && resolvedConversationId) {
             router.replace(`/c/${resolvedConversationId}`);
           }
         }
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
-        const message = err instanceof Error ? err.message : "Something went wrong";
+        const message =
+          err instanceof Error ? err.message : "Something went wrong";
         toast.error(message);
         setMessages((prev) =>
           prev.map((m) =>
@@ -199,13 +339,21 @@ export function ChatPanel({
         abortRef.current = null;
       }
     },
-    [conversationId, onConversationCreated, onConversationTouched, router, sending],
+    [
+      attachments,
+      conversationId,
+      input,
+      onConversationCreated,
+      onConversationTouched,
+      router,
+      sending,
+    ],
   );
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      send(input);
+      send();
     }
   }
 
@@ -213,10 +361,7 @@ export function ChatPanel({
 
   return (
     <div className="relative flex h-svh flex-1 flex-col">
-      <div
-        ref={scrollerRef}
-        className="flex-1 overflow-y-auto"
-      >
+      <div ref={scrollerRef} className="flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-8 px-4 pt-8 pb-44 sm:px-6 lg:px-8">
           {isEmpty ? (
             <Welcome
@@ -237,12 +382,15 @@ export function ChatPanel({
       </div>
 
       <Composer
-        ref={composerRef}
+        textareaRef={composerRef}
         value={input}
         onChange={setInput}
-        onSubmit={() => send(input)}
+        onSubmit={() => send()}
         onKeyDown={handleKeyDown}
         sending={sending}
+        attachments={attachments}
+        onFiles={handleFiles}
+        onRemoveAttachment={removeAttachment}
       />
     </div>
   );
@@ -266,7 +414,8 @@ function Welcome({
         </h1>
         <p className="max-w-md text-balance text-muted-foreground">
           I am Vaidik, your AI Pandit trained on classical Vedic Jyotish. Share
-          a question and I will read the chart for you.
+          a question or upload your kundli image and I will read the chart for
+          you.
         </p>
       </div>
 
@@ -304,6 +453,7 @@ function MessageRow({
 }) {
   if (message.role === "system") return null;
   const isUser = message.role === "user";
+  const imgs = (message.attachments ?? []).filter((a) => a.type === "image");
 
   return (
     <div className={cn("flex gap-3 sm:gap-4", isUser && "flex-row-reverse")}>
@@ -324,29 +474,63 @@ function MessageRow({
         )}
       </Avatar>
 
-      <div className={cn("flex max-w-[85%] flex-col gap-1", isUser && "items-end")}>
+      <div
+        className={cn(
+          "flex max-w-[85%] flex-col gap-1.5",
+          isUser && "items-end",
+        )}
+      >
         <span className="text-xs font-medium text-muted-foreground">
           {isUser ? "You" : "Vaidik"}
         </span>
-        <div
-          className={cn(
-            "rounded-2xl px-4 py-3 text-[15px] leading-relaxed",
-            isUser
-              ? "bg-primary text-primary-foreground rounded-tr-sm"
-              : "bg-muted/60 text-foreground rounded-tl-sm border border-border/60",
-          )}
-        >
-          {isUser ? (
-            <p className="whitespace-pre-wrap">{message.content}</p>
-          ) : message.content ? (
-            <Markdown content={message.content} />
-          ) : (
-            <TypingDots />
-          )}
-          {!isUser && message.pending && message.content ? (
-            <span className="ml-1 inline-block size-1.5 animate-pulse rounded-full bg-primary align-middle" />
-          ) : null}
-        </div>
+
+        {imgs.length > 0 ? (
+          <div
+            className={cn(
+              "grid gap-1.5",
+              imgs.length === 1 ? "grid-cols-1" : "grid-cols-2",
+            )}
+          >
+            {imgs.map((img, i) => (
+              // eslint-disable-next-line @next/next/no-img-element
+              <a
+                key={`${img.url}-${i}`}
+                href={img.url}
+                target="_blank"
+                rel="noreferrer"
+                className="overflow-hidden rounded-2xl border border-border/60"
+              >
+                <img
+                  src={img.url}
+                  alt={img.name ?? "attachment"}
+                  className="h-48 w-full object-cover"
+                />
+              </a>
+            ))}
+          </div>
+        ) : null}
+
+        {message.content || (!isUser && message.pending) ? (
+          <div
+            className={cn(
+              "rounded-3xl px-4 py-3 text-[15px] leading-relaxed",
+              isUser
+                ? "bg-primary text-primary-foreground rounded-tr-md"
+                : "bg-muted/60 text-foreground rounded-tl-md border border-border/60",
+            )}
+          >
+            {isUser ? (
+              <p className="whitespace-pre-wrap">{message.content}</p>
+            ) : message.content ? (
+              <Markdown content={message.content} />
+            ) : (
+              <TypingDots />
+            )}
+            {!isUser && message.pending && message.content ? (
+              <span className="ml-1 inline-block size-1.5 animate-pulse rounded-full bg-primary align-middle" />
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -363,70 +547,223 @@ function TypingDots() {
 }
 
 type ComposerProps = {
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
   value: string;
   onChange: (v: string) => void;
   onSubmit: () => void;
   onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
   sending: boolean;
+  attachments: LocalAttachment[];
+  onFiles: (files: FileList | File[]) => void;
+  onRemoveAttachment: (localId: string) => void;
 };
 
-const Composer = ({
-  ref,
+function Composer({
+  textareaRef,
   value,
   onChange,
   onSubmit,
   onKeyDown,
   sending,
-}: ComposerProps & {
-  ref?: React.RefObject<HTMLTextAreaElement | null>;
-}) => {
-  // Auto-grow
+  attachments,
+  onFiles,
+  onRemoveAttachment,
+}: ComposerProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+
+  // Auto-grow textarea
   useEffect(() => {
-    const el = ref?.current;
+    const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  }, [value, ref]);
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+  }, [value, textareaRef]);
+
+  function onPick(e: ChangeEvent<HTMLInputElement>) {
+    if (e.target.files && e.target.files.length > 0) {
+      onFiles(e.target.files);
+      e.target.value = "";
+    }
+  }
+
+  function onPaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const items = e.clipboardData?.files;
+    if (items && items.length > 0) {
+      const imgs = Array.from(items).filter((f) => f.type.startsWith("image/"));
+      if (imgs.length > 0) {
+        e.preventDefault();
+        onFiles(imgs);
+      }
+    }
+  }
+
+  const canSend =
+    !sending &&
+    (value.trim().length > 0 ||
+      attachments.some((a) => !a.uploading) ||
+      false) &&
+    !attachments.some((a) => a.uploading);
 
   return (
-    <div className="pointer-events-none absolute bottom-0 left-0 right-0 px-4 pb-6 pt-10 sm:px-6 lg:px-8">
-      <div className="absolute inset-x-0 bottom-0 -z-10 h-32 bg-gradient-to-t from-background via-background/80 to-transparent" />
-      <form
-        className="pointer-events-auto mx-auto flex w-full max-w-3xl items-end gap-2 rounded-2xl border border-border bg-card p-2 shadow-lg shadow-amber-900/5 focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20"
-        onSubmit={(e) => {
-          e.preventDefault();
-          onSubmit();
+    <div className="pointer-events-none absolute bottom-0 left-0 right-0 px-4 pb-6 pt-12 sm:px-6 lg:px-8">
+      <div className="absolute inset-x-0 bottom-0 -z-10 h-36 bg-gradient-to-t from-background via-background/80 to-transparent" />
+
+      <div
+        className="pointer-events-auto mx-auto w-full max-w-3xl"
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes("Files")) {
+            e.preventDefault();
+            setDragOver(true);
+          }
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          if (e.dataTransfer.files.length > 0) {
+            e.preventDefault();
+            setDragOver(false);
+            onFiles(e.dataTransfer.files);
+          }
         }}
       >
-        <Textarea
-          ref={ref}
-          rows={1}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={onKeyDown}
-          placeholder="Apne kundli ke baare mein kuch puchein..."
-          className="min-h-10 flex-1 resize-none border-0 bg-transparent px-2 py-2 text-[15px] shadow-none focus-visible:ring-0"
-          disabled={sending}
-        />
-        <Button
-          type="submit"
-          size="icon"
-          disabled={sending || !value.trim()}
-          className="size-10 shrink-0 rounded-xl"
-          aria-label="Send"
-        >
-          {sending ? (
-            <Loader2 className="size-4 animate-spin" />
-          ) : (
-            <ArrowUp className="size-4" />
+        <form
+          className={cn(
+            "group/composer flex w-full flex-col gap-2 rounded-[28px] border border-border/70 bg-card/95 px-2 pb-2 pt-2 shadow-[0_8px_32px_-8px_rgba(180,83,9,0.18)] backdrop-blur",
+            "transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/15",
+            dragOver && "border-primary/60 ring-2 ring-primary/25",
           )}
-        </Button>
-      </form>
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSubmit();
+          }}
+        >
+          {attachments.length > 0 ? (
+            <div className="flex flex-wrap gap-2 px-2 pt-1.5">
+              {attachments.map((a) => (
+                <AttachmentChip
+                  key={a.localId}
+                  att={a}
+                  onRemove={() => onRemoveAttachment(a.localId)}
+                />
+              ))}
+            </div>
+          ) : null}
+
+          <Textarea
+            ref={textareaRef}
+            rows={1}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onKeyDown={onKeyDown}
+            onPaste={onPaste}
+            placeholder={
+              dragOver
+                ? "Drop image to attach"
+                : "Apne kundli ke baare mein kuch puchein…"
+            }
+            className={cn(
+              "min-h-11 w-full resize-none border-0 bg-transparent px-3 py-2 text-[15px] shadow-none",
+              "placeholder:text-muted-foreground/70",
+              "focus-visible:ring-0 focus-visible:outline-none",
+            )}
+            disabled={sending}
+          />
+
+          <div className="flex items-center justify-between gap-2 px-1.5">
+            <div className="flex items-center gap-1">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                multiple
+                hidden
+                onChange={onPick}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="size-9 rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={sending}
+                aria-label="Attach image"
+                title="Attach image"
+              >
+                <Paperclip className="size-4" />
+              </Button>
+              <span className="hidden text-[11px] text-muted-foreground sm:inline">
+                Press{" "}
+                <kbd className="rounded border border-border/60 bg-muted/60 px-1 py-0.5 text-[10px] font-medium">
+                  ⏎
+                </kbd>{" "}
+                to send,{" "}
+                <kbd className="rounded border border-border/60 bg-muted/60 px-1 py-0.5 text-[10px] font-medium">
+                  Shift + ⏎
+                </kbd>{" "}
+                for new line
+              </span>
+            </div>
+
+            <Button
+              type="submit"
+              size="icon"
+              disabled={!canSend}
+              className={cn(
+                "size-9 shrink-0 rounded-full transition-transform",
+                canSend && "hover:scale-105 active:scale-95",
+              )}
+              aria-label="Send"
+            >
+              {sending ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <ArrowUp className="size-4" />
+              )}
+            </Button>
+          </div>
+        </form>
+      </div>
+
       <p className="pointer-events-none mt-2 text-center text-[11px] text-muted-foreground">
-        Vaidik can be wrong. For life decisions, also consult a human pandit you trust.
+        Vaidik can be wrong. For life decisions, also consult a human pandit you
+        trust.
       </p>
     </div>
   );
-};
+}
 
-Composer.displayName = "Composer";
+function AttachmentChip({
+  att,
+  onRemove,
+}: {
+  att: LocalAttachment;
+  onRemove: () => void;
+}) {
+  return (
+    <div className="group/att relative size-16 overflow-hidden rounded-xl border border-border/70 bg-muted">
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={att.previewUrl ?? att.url}
+        alt={att.name ?? "attachment"}
+        className="size-full object-cover"
+      />
+      {att.uploading ? (
+        <div className="absolute inset-0 grid place-items-center bg-background/60 backdrop-blur-sm">
+          <Loader2 className="size-4 animate-spin text-primary" />
+        </div>
+      ) : (
+        <div className="pointer-events-none absolute inset-0 grid place-items-center bg-foreground/0 transition group-hover/att:bg-foreground/30">
+          <ImageIcon className="size-4 text-background opacity-0 transition group-hover/att:opacity-100" />
+        </div>
+      )}
+      <button
+        type="button"
+        onClick={onRemove}
+        className="absolute right-1 top-1 grid size-5 place-items-center rounded-full bg-foreground/80 text-background opacity-0 shadow transition group-hover/att:opacity-100 hover:bg-foreground"
+        aria-label="Remove attachment"
+      >
+        <X className="size-3" />
+      </button>
+    </div>
+  );
+}
